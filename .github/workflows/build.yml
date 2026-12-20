@@ -5,7 +5,7 @@ name: Build
 # Started by the private repo on each push to main that changes code
 # (repository_dispatch "build" with the commit), or by hand.
 # Steps: tests on Linux, then on Windows: build the installer, install it,
-# engine self-test, GUI test over WebView2 CDP, Microsoft Defender scan.
+# engine self-test, GUI test over WebView2 CDP, Microsoft Defender scan, ClamAV scan (required).
 # Publishes a release here only when every check passed, the run was asked to
 # publish, and the version in src-tauri/tauri.conf.json has no release yet.
 #
@@ -159,6 +159,7 @@ jobs:
             exit 0
           }
           $bad = $false
+          $down = $false
           foreach ($f in @($env:SETUP_EXE, $env:INSTALLED_EXE)) {
             Write-Host "Scanning $f"
             $out = & $mp -Scan -ScanType 3 -File $f -DisableRemediation 2>&1
@@ -166,10 +167,43 @@ jobs:
             $out | ForEach-Object { Write-Host $_ }
             "scan $f exit $code" | Out-File -Append smoke-out\defender.txt
             $out | Out-File -Append smoke-out\defender.txt
-            if ($code -ne 0) { $bad = $true }
+            if ($code -ne 0) { if (($out | Out-String) -match '0x800106ba') { $down = $true } else { $bad = $true } }
           }
           if ($bad) { throw "Microsoft Defender reported a threat or a scan error (see output above)" }
+          if ($down) { Write-Host "::warning::The Microsoft Defender service is not running on this runner, so Defender did not scan. The ClamAV scan that follows is required."; exit 0 }
           Write-Host "Defender found no threats."
+      - name: Restore ClamAV virus definitions
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}\clamdb
+          key: clamdb-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: clamdb-
+      - name: Smoke test, ClamAV scan (required)
+        shell: pwsh
+        run: |
+          choco install clamav -y --no-progress
+          if ($LASTEXITCODE -ne 0) { throw "ClamAV did not install" }
+          $exe = Get-ChildItem "$env:ProgramFiles\ClamAV", "C:\ProgramData\chocolatey\lib\clamav" -Recurse -Filter clamscan.exe -ErrorAction SilentlyContinue | Select-Object -First 1
+          if (-not $exe) { throw "clamscan.exe was not found after installing ClamAV" }
+          $dir = $exe.DirectoryName
+          $db = Join-Path $env:RUNNER_TEMP "clamdb"
+          New-Item -ItemType Directory -Force $db | Out-Null
+          $conf = Join-Path $env:RUNNER_TEMP "freshclam.conf"
+          "DatabaseDirectory $db`nDatabaseMirror database.clamav.net`n" | Out-File -Encoding ascii $conf
+          & "$dir\freshclam.exe" --config-file="$conf" --stdout
+          if ($LASTEXITCODE -ne 0) { throw "ClamAV could not update its virus definitions" }
+          $bad = $false
+          foreach ($f in @($env:SETUP_EXE, $env:INSTALLED_EXE)) {
+            Write-Host "ClamAV scanning $(Split-Path $f -Leaf)"
+            # Raised size limits, and a file over them counts as a failure instead of being skipped.
+            $out = & "$dir\clamscan.exe" --database="$db" --max-filesize=1000M --max-scansize=2000M --alert-exceeds-max=yes "$f" 2>&1
+            $code = $LASTEXITCODE
+            $out | ForEach-Object { Write-Host $_ }
+            if (Test-Path smoke-out) { "clamav $(Split-Path $f -Leaf) exit $code" | Out-File -Append smoke-out\defender.txt; $out | Out-File -Append smoke-out\defender.txt }
+            if ($code -ne 0) { $bad = $true }
+          }
+          if ($bad) { throw "ClamAV reported a threat or a scan error (see output above)" }
+          Write-Host "ClamAV found no threats."
       - name: Keep the smoke test results
         if: always()
         uses: actions/upload-artifact@v4
